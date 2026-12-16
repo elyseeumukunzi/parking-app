@@ -1,10 +1,7 @@
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { Tabs } from 'expo-router';
 import React from 'react';
-import { Platform } from 'react-native';
 
-import { HapticTab } from '@/components/HapticTab';
-import TabBarBackground from '@/components/ui/TabBarBackground';
 import { theme } from '@/constants/theme';
 import { useT, type StrKey } from '@/lib/i18n';
 
@@ -22,9 +19,6 @@ export default function TabLayout() {
       screenOptions={{
         tabBarActiveTintColor: theme.colors.primary,
         headerShown: false,
-        tabBarButton: HapticTab,
-        tabBarBackground: TabBarBackground,
-        tabBarStyle: Platform.select({ ios: { position: 'absolute' }, default: {} }),
       }}>
       {TABS.map((tab) => (
         <Tabs.Screen

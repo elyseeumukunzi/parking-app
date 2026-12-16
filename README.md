@@ -40,9 +40,9 @@ npx tsc --noEmit      # type check
 npx expo lint
 ```
 
-The API URL lives in `lib/config.ts`. It points at production by default. For local development, or a phone
-on the same Wi-Fi, switch to the commented line and use your PC's LAN address, e.g.
-`http://<LAN-IP>/parking-app/api.php?endpoint=`. Do not commit a LAN address.
+The app talks to production by default (`lib/config.ts`). To test against your local XAMPP from a phone on
+the same Wi-Fi, create `.env.local` (gitignored) with
+`EXPO_PUBLIC_API_URL=http://<LAN-IP>/parking-app/api.php?endpoint=` and restart `npx expo start`.
 
 ## Building the APK
 
@@ -63,7 +63,7 @@ Download the APK from the EAS build page and install it on the phones. The `andr
 2. Back up the production database.
 3. Run `migrations/2026-12-08-overhaul.sql` on production.
 4. Upload `api.php`, `lib.php`, `config.php` (created on the server from `config.example.php`) and `.htaccess`.
-5. Confirm `lib/config.ts` points at production, then build the APK.
+5. Build the APK. EAS builds skip the gitignored `.env.local`, so they use production. For a local build (`npm run android:build`), delete or rename `.env.local` first.
 6. Verify `GET /config.php` returns 403 on the server.
 7. Install the new APK on every attendant's phone the same day (old apps do not speak the new API).
 8. Confirm the host runs PHP >= 8.2 (`mysqli::execute_query`).
