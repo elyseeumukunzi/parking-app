@@ -1,200 +1,215 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import axios from 'axios';
-import { router } from 'expo-router';
-import * as React from 'react';
-import { useState } from 'react';
-import { Alert, ScrollView, StyleSheet, View } from 'react-native';
-import { Button, HelperText, RadioButton, Surface, Text, TextInput } from 'react-native-paper';
-import CONFIG from '../config';
+import { useFocusEffect } from 'expo-router';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { KeyboardAvoidingView, Platform, ScrollView, StyleSheet, TextInput as RNTextInput, View } from 'react-native';
+import { Button, Chip, SegmentedButtons, Text, TextInput } from 'react-native-paper';
+import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { api } from '@/lib/api';
+import { formatRwf, MIN_PLATE_LEN, normalizePlate } from '@/lib/format';
+import { useT } from '@/lib/i18n';
+import { useToast } from '@/lib/toast';
+import type { Category, Location, Parking, PayStatus, VehicleHistory } from '@/lib/types';
 
-
-export default function AddParkingScreen() {
-  const [category, setCategory] = useState('Car');
+export default function CheckInScreen() {
+  const { t } = useT();
+  const toast = useToast();
+  const plateRef = useRef<RNTextInput>(null);
+  const seq = useRef(0);
+  const inflight = useRef(false);
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [locations, setLocations] = useState<Location[]>([]);
   const [plate, setPlate] = useState('');
   const [phone, setPhone] = useState('');
-  const [date, setDate] = useState(new Date().toISOString().slice(0, 10)); // YYYY-MM-DD
-  const [payment, setPayment] = useState('200');
-  const [status, setStatus] = useState('paid');
-  const [user_id, setUserId] = useState('');
-  const [submitted, setSubmitted] = useState(false);
-  const [location, setLocation] = useState('');
-  const now = new Date();
+  const [categoryId, setCategoryId] = useState<number | null>(null);
+  const [locationId, setLocationId] = useState<number | null>(null);
+  const [amount, setAmount] = useState('');
+  const amountTouched = useRef(false);
+  const [pay, setPay] = useState<PayStatus>('paid');
+  const [debt, setDebt] = useState(0);
+  const [already, setAlready] = useState(false);
+  const [busy, setBusy] = useState(false);
 
+  useFocusEffect(
+    useCallback(() => {
+      (async () => {
+        try {
+          const [c, l, last] = await Promise.all([
+            api<Category[]>('categories'),
+            api<Location[]>('locations'),
+            AsyncStorage.getItem('lastLocationId'),
+          ]);
+          setCategories(c);
+          setLocations(l);
+          setCategoryId((cur) => (c.some((x) => x.id === cur) ? cur : null));
+          setLocationId((cur) => {
+            const keep = l.some((x) => x.id === cur) ? cur : null;
+            return keep ?? (l.find((x) => String(x.id) === last)?.id ?? null);
+          });
+        } catch (e) {
+          toast.showError(e);
+        }
+      })();
+    }, [toast]),
+  );
 
-  const handleSubmit = async () => {
+  const pickCategory = (c: Category) => {
+    setCategoryId(c.id);
+    amountTouched.current = false;
+    setAmount(String(c.price));
+  };
+
+  const pickLocation = (id: number) => {
+    setLocationId(id);
+    AsyncStorage.setItem('lastLocationId', String(id));
+  };
+
+  const onPlateChange = (v: string) => {
+    seq.current++;
+    setPlate(normalizePlate(v));
+    setDebt(0);
+    setAlready(false);
+  };
+
+  const lookup = async () => {
+    if (plate.length < MIN_PLATE_LEN) return;
+    const mine = ++seq.current;
     try {
-      // Fetch user ID from AsyncStorage
-      const storedUserId = await AsyncStorage.getItem('userId');
-      if (!storedUserId) {
-        Alert.alert('Error', 'User ID not found. Please log in again.');
-        return;
+      const h = await api<VehicleHistory>('vehicle_history', { plate });
+      if (mine !== seq.current) return;
+      setAlready(h.parkings.some((p) => p.parking_status === 'active'));
+      setDebt(h.unpaid_total);
+      if (h.vehicle) {
+        if (h.vehicle.phone) setPhone(h.vehicle.phone);
+        const c = categories.find((x) => x.id === h.vehicle!.category_id);
+        if (c) {
+          if (amountTouched.current) setCategoryId(c.id); // keep the typed amount
+          else pickCategory(c);
+        }
       }
+    } catch {
+      // lookup is only a hint; fail silently
+    }
+  };
 
-      setUserId(storedUserId);
-      setSubmitted(true);
+  // debounced lookup while typing (blur and submit also run it)
+  useEffect(() => {
+    if (plate.length < MIN_PLATE_LEN) return;
+    const id = setTimeout(lookup, 600);
+    return () => clearTimeout(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [plate]);
 
-      // Prepare request data
-      const requestData = {
-        plate_number: plate,
-        category: category,  // assuming your backend handles this
-        phone: phone,
-        arrival_date: date,
-        payment: payment,
-        payment_status: status,
-        user_id: storedUserId,
-        arrival_time: now.toTimeString().split(' ')[0],
-        departure_date: date,
-        departure_time: '',
-        parking_status: 'active',
-        location_id: location,
-      };
+  const charges = Number(amount);
+  const valid = plate.length >= MIN_PLATE_LEN && categoryId !== null && locationId !== null && amount !== '' && charges >= 0 && !Number.isNaN(charges);
 
-      // Send data to the API
-      const response = await axios.post(`${CONFIG.API_BASE_URL}save_parking`, requestData);
-
-      if (response.data.success) {
-        Alert.alert('Success', 'Parking registered successfully!');
-        //navigate to search 
-        router.replace('/(tabs)/search'); // Navigate to search screen
-      } else {
-        Alert.alert('Error', response.data.error || 'Something went wrong.');
-      }
-    } catch (error) {
-      Alert.alert('Error', 'Failed to submit. ' + error.message);
+  const submit = async () => {
+    if (inflight.current) return;
+    inflight.current = true;
+    setBusy(true);
+    try {
+      const p = await api<Parking>('checkin', {
+        plate,
+        category_id: categoryId,
+        phone: phone.trim() || undefined,
+        location_id: locationId,
+        charges,
+        payment_status: pay,
+      });
+      toast.show(t('checkin.success', { plate: p.plate_number }), 'success');
+      seq.current++;
+      amountTouched.current = false;
+      setPlate('');
+      setPhone('');
+      setDebt(0);
+      setAlready(false);
+      plateRef.current?.focus();
+    } catch (e) {
+      toast.showError(e);
     } finally {
-      // Reset submission flag after 2 seconds
-      setTimeout(() => setSubmitted(false), 2000);
+      inflight.current = false;
+      setBusy(false);
     }
   };
 
   return (
-    <ScrollView contentContainerStyle={styles.scrollContent}>
-      <Surface style={styles.container} elevation={4}>
-        <Text variant="headlineMedium" style={styles.title}>Add New Parking</Text>
+    <SafeAreaView style={styles.screen} edges={['top']}>
+      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+        <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+          <Text variant="headlineSmall" style={styles.title}>{t('tabs.checkin')}</Text>
 
-        <Text variant="titleSmall" style={styles.label}>Vehicle Category</Text>
-        <RadioButton.Group onValueChange={setCategory} value={category}>
-          <View style={styles.radioRow}>
-            <RadioButton.Item label="Imodoka" value="3" />
-            <RadioButton.Item label="Moto" value="2" />
-            <RadioButton.Item label="Igare" value="1" />
-          </View>
-        </RadioButton.Group>
+          <TextInput
+            ref={plateRef}
+            mode="outlined"
+            label={t('checkin.plate')}
+            value={plate}
+            onChangeText={onPlateChange}
+            onBlur={lookup}
+            onSubmitEditing={lookup}
+            autoCapitalize="characters"
+            autoCorrect={false}
+          />
+          {already && <Text style={styles.error}>{t('checkin.already')}</Text>}
+          {debt > 0 && <Text style={styles.info}>{t('checkin.debt', { amount: formatRwf(debt) })}</Text>}
 
-        <TextInput
-          label="Plate Number"
-          value={plate}
-          onChangeText={setPlate}
-          style={styles.input}
-          mode="outlined"
-        />
-        <HelperText type="info" visible={true}>
-          Example: RAA123B
-        </HelperText>
+          <TextInput
+            mode="outlined"
+            label={t('checkin.phone')}
+            value={phone}
+            onChangeText={setPhone}
+            keyboardType="phone-pad"
+          />
 
-        <TextInput
-          label="Phone Number"
-          value={phone}
-          onChangeText={setPhone}
-          style={styles.input}
-          mode="outlined"
-          keyboardType="phone-pad"
-        />
-
-        <TextInput
-          label="Date"
-          value={date}
-          onChangeText={setDate}
-          style={styles.input}
-          mode="outlined"
-          editable={false}
-        />
-
-        <TextInput
-          label="Payment Amount (RWF)"
-          value={payment}
-          onChangeText={setPayment}
-          style={styles.input}
-          mode="outlined"
-          keyboardType="numeric"
-        />
-
-        <Text variant="titleSmall" style={styles.label}>Payment Status</Text>
-        <RadioButton.Group onValueChange={setStatus} value={status}>
-          <View style={styles.radioRow}>
-            <RadioButton.Item label="Paid" value="paid" />
-            <RadioButton.Item label="Unpaid" value="unpaid" />
-          </View>
-        </RadioButton.Group>
-
-        <Text variant="titleSmall" style={styles.label}>Location on Muhanga Modern Market </Text>
-        <RadioButton.Group onValueChange={setLocation} value={location}>
-          <View style={styles.radioRow}>
-            <RadioButton.Item label="Imbere" value="1" />
-            <RadioButton.Item label="Inyuma" value="2" />
-          </View>
-          <Text variant="titleSmall" style={styles.label}>Location in Kamonyi Markets </Text>
-
-          <View style={styles.radioRow}>
-            <RadioButton.Item label="Gashyushya" value="3" />
-            <RadioButton.Item label="Mugina" value="4" />
-
+          <Text variant="titleSmall">{t('checkin.category')}</Text>
+          <View style={styles.chips}>
+            {categories.map((c) => (
+              <Chip key={c.id} selected={categoryId === c.id} onPress={() => pickCategory(c)}>
+                {`${c.name} · ${formatRwf(c.price)}`}
+              </Chip>
+            ))}
           </View>
 
+          <Text variant="titleSmall">{t('checkin.location')}</Text>
+          <View style={styles.chips}>
+            {locations.map((l) => (
+              <Chip key={l.id} selected={locationId === l.id} onPress={() => pickLocation(l.id)}>
+                {l.location}
+              </Chip>
+            ))}
+          </View>
 
+          <TextInput
+            mode="outlined"
+            label={t('checkin.amount')}
+            value={amount}
+            onChangeText={(v) => { amountTouched.current = true; setAmount(v.replace(/[^0-9]/g, '')); }}
+            keyboardType="numeric"
+          />
 
-        </RadioButton.Group>
+          <SegmentedButtons
+            value={pay}
+            onValueChange={(v) => setPay(v as PayStatus)}
+            buttons={[
+              { value: 'paid', label: t('parking.paid') },
+              { value: 'unpaid', label: t('parking.unpaid') },
+            ]}
+          />
 
-        <Button mode="contained" onPress={handleSubmit} style={styles.button}>
-          Add Parking
-        </Button>
-        {submitted && <Text style={styles.success}>Parking details added!</Text>}
-      </Surface>
-    </ScrollView>
+          <Button mode="contained" onPress={submit} disabled={!valid || busy} loading={busy} contentStyle={styles.btn}>
+            {t('checkin.submit')}
+          </Button>
+        </ScrollView>
+      </KeyboardAvoidingView>
+    </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  scrollContent: {
-    flexGrow: 1,
-    paddingVertical: 24,
-    backgroundColor: '#fff',
-  },
-  container: {
-    margin: 16,
-    padding: 20,
-    borderRadius: 14,
-    backgroundColor: '#f7f7fa',
-  },
-  title: {
-    marginBottom: 18,
-    fontWeight: 'bold',
-    textAlign: 'center',
-  },
-  label: {
-    marginTop: 14,
-    marginBottom: 2,
-    fontWeight: '600',
-  },
-  input: {
-    marginBottom: 8,
-    backgroundColor: '#fff',
-  },
-  radioRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    marginBottom: 8,
-  },
-  button: {
-    marginTop: 18,
-    paddingVertical: 6,
-    borderRadius: 8,
-  },
-  success: {
-    color: 'green',
-    marginTop: 14,
-    textAlign: 'center',
-    fontWeight: 'bold',
-  },
+  screen: { flex: 1, backgroundColor: '#F8FAFC' },
+  content: { padding: 16, paddingBottom: 32, gap: 12 },
+  title: { fontWeight: '700' },
+  chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  error: { color: '#B91C1C' },
+  info: { color: '#0369A1' },
+  btn: { paddingVertical: 6 },
 });

@@ -37,3 +37,8 @@ yarn-error.*
 *.tsbuildinfo
 
 app-example
+
+# agent workspaces
+.superpowers/
+.omc/
+config.php

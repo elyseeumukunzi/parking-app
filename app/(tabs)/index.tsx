@@ -1,211 +1,101 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
-import axios from 'axios';
-import { router } from 'expo-router';
-import { useEffect, useState } from 'react';
-import { ActivityIndicator, ScrollView, StyleSheet, View } from 'react-native';
-import { Surface, Text, useTheme } from 'react-native-paper';
-import CONFIG from '../config';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
+import { useFocusEffect } from 'expo-router';
+import { useCallback, useState } from 'react';
+import { FlatList, RefreshControl, ScrollView, StyleSheet, View } from 'react-native';
+import { Chip, Text } from 'react-native-paper';
+import { SafeAreaView } from 'react-native-safe-area-context';
 
-interface TodayStats {
-  total_entries: number;
-  paid_entries: number;
-  unpaid_entries: number;
-  total_revenue: number;
-  active_entries: number;
-  busiest_hour: string;
-}
-
-interface LocationStats {
-  name: string;
-  available: number;
-  total: number;
-}
+import { CheckoutDialog } from '@/components/CheckoutDialog';
+import { ParkingCard } from '@/components/ParkingCard';
+import { StatCard } from '@/components/StatCard';
+import { api } from '@/lib/api';
+import { useAuth } from '@/lib/auth';
+import { formatRwf } from '@/lib/format';
+import { useT } from '@/lib/i18n';
+import { useToast } from '@/lib/toast';
+import type { Parking, TodayStats } from '@/lib/types';
 
 export default function HomeScreen() {
-  const theme = useTheme();
-  const [loading, setLoading] = useState(true);
-  const [authenticated, setAuthenticated] = useState(false);
+  const { t } = useT();
+  const { user } = useAuth();
+  const toast = useToast();
   const [stats, setStats] = useState<TodayStats | null>(null);
-  const [locations, setLocations] = useState<LocationStats[]>([]);
-  const [error, setError] = useState('');
+  const [list, setList] = useState<Parking[]>([]);
+  const [loc, setLoc] = useState<number | null>(null);
+  const [loaded, setLoaded] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [selected, setSelected] = useState<Parking | null>(null);
 
-  useEffect(() => {
-    const checkAuth = async () => {
-      try {
-        const token = await AsyncStorage.getItem('authToken');
-        const userId = await AsyncStorage.getItem('userId');
-        
-        if (!token || !userId) {
-          router.replace('/(auth)/splash');
-          return;
-        }
-
-        setAuthenticated(true);
-        fetchDashboardData(userId);
-      } catch (e) {
-        console.error('Auth error:', e);
-        setError('Authentication error');
-        setLoading(false);
-      }
-    };
-
-    checkAuth();
-  }, []);
-
-  const fetchDashboardData = async (userId: string) => {
+  const load = useCallback(async () => {
+    setRefreshing(true);
     try {
-      const response = await axios.post(`${CONFIG.API_BASE_URL}today_stats`, {
-        user_id: userId
-      });
-
-      if (response.data.success) {
-        setStats(response.data.stats);
-        setLocations(response.data.locations);
-      } else {
-        setError('Failed to load dashboard data');
-      }
-    } catch (err) {
-      console.error('Error fetching dashboard data:', err);
-      setError('Error connecting to server');
+      const [s, l] = await Promise.all([api<TodayStats>('today_stats'), api<Parking[]>('active_parkings')]);
+      setStats(s);
+      setList(l);
+      setLoaded(true);
+    } catch (e) {
+      toast.showError(e);
     } finally {
-      setLoading(false);
+      setRefreshing(false);
     }
-  };
+  }, [toast]);
 
-  if (loading) {
-    return (
-      <View style={styles.loadingContainer}>
-        <ActivityIndicator size="large" />
-      </View>
-    );
-  }
+  useFocusEffect(useCallback(() => { load(); }, [load]));
 
-  if (error) {
-    return (
-      <View style={styles.errorContainer}>
-        <Text style={styles.errorText}>{error}</Text>
+  const shown = loc === null ? list : list.filter((p) => p.location_id === loc);
+
+  const header = (
+    <View style={styles.header}>
+      <Text variant="headlineSmall" style={styles.greeting}>{t('home.greeting', { name: user?.name ?? '' })}</Text>
+      <View style={styles.row}>
+        <StatCard label={t('home.entries')} value={stats?.total_entries ?? 0} icon="car-multiple" />
+        <StatCard label={t('home.active')} value={stats?.active_entries ?? 0} icon="car-clock" color="#0369A1" />
       </View>
-    );
-  }
+      <View style={styles.row}>
+        <StatCard label={t('home.unpaid')} value={stats?.unpaid_entries ?? 0} icon="cash-remove" color="#B91C1C" />
+        <StatCard label={t('home.revenue')} value={formatRwf(stats?.revenue ?? 0)} icon="cash-check" color="#15803D" />
+      </View>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>
+        <Chip selected={loc === null} onPress={() => setLoc(null)}>{t('home.all')}</Chip>
+        {stats?.locations.map((l) => (
+          <Chip key={l.id} selected={loc === l.id} onPress={() => setLoc(l.id)}>{`${l.location} (${l.active})`}</Chip>
+        ))}
+      </ScrollView>
+    </View>
+  );
 
   return (
-    <ScrollView contentContainerStyle={styles.scrollContent}>
-      {/* Today's Overview */}
-      <Surface style={styles.card}>
-        <Text variant="headlineMedium" style={styles.cardTitle}>Today's Overview</Text>
-        
-        <View style={styles.statsContainer}>
-          <View style={styles.statItem}>
-            <Text variant="displayMedium">{stats?.total_entries || 0}</Text>
-            <Text variant="bodyMedium">Total</Text>
+    <SafeAreaView style={styles.screen} edges={['top']}>
+      <FlatList
+        data={shown}
+        keyExtractor={(p) => String(p.id)}
+        ListHeaderComponent={header}
+        renderItem={({ item }) => <ParkingCard parking={item} onPress={() => setSelected(item)} />}
+        ItemSeparatorComponent={() => <View style={{ height: 10 }} />}
+        contentContainerStyle={styles.content}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={load} />}
+        ListEmptyComponent={
+          !loaded ? null : <View style={styles.empty}>
+            <MaterialCommunityIcons name="car-off" size={56} color="#94A3B8" />
+            <Text variant="bodyLarge" style={{ color: '#64748B' }}>{t('home.empty')}</Text>
           </View>
-          
-          <View style={styles.statItem}>
-            <Text variant="displayMedium" style={{ color: '#4CAF50' }}>
-              {stats?.paid_entries || 0}
-            </Text>
-            <Text variant="bodyMedium">Paid</Text>
-          </View>
-          
-          <View style={styles.statItem}>
-            <Text variant="displayMedium" style={{ color: '#F44336' }}>
-              {stats?.unpaid_entries || 0}
-            </Text>
-            <Text variant="bodyMedium">Unpaid</Text>
-          </View>
-        </View>
-
-        <View style={styles.revenueContainer}>
-          <Text variant="titleMedium">
-            Total Revenue: {stats?.total_revenue?.toLocaleString() || '0'} RWF
-          </Text>
-          <Text variant="bodyMedium">
-            Busiest Hour: {stats?.busiest_hour || 'N/A'}
-          </Text>
-          <Text variant="bodySmall" style={{ marginTop: 4, color: '#666' }}>
-            Active Parkings: {stats?.active_entries || 0}
-          </Text>
-        </View>
-      </Surface>
-
-      {/* Available Parking */}
-      <Surface style={styles.card}>
-        <Text variant="headlineSmall" style={styles.cardTitle}>Available Parking</Text>
-        {locations.length > 0 ? (
-          locations.map((location, index) => (
-            <View key={index} style={styles.locationItem}>
-              <Text>{location.name}</Text>
-              <Text>
-                <Text style={{ color: location.available > 0 ? '#4CAF50' : '#F44336' }}>
-                  {location.available}
-                </Text>
-                {` / ${location.total} available`}
-              </Text>
-            </View>
-          ))
-        ) : (
-          <Text style={styles.noDataText}>No parking location data available</Text>
-        )}
-      </Surface>
-    </ScrollView>
+        }
+      />
+      <CheckoutDialog
+        parking={selected}
+        onDismiss={() => setSelected(null)}
+        onDone={() => { setSelected(null); load(); }}
+      />
+    </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  scrollContent: {
-    flexGrow: 1,
-    padding: 16,
-  },
-  loadingContainer: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  errorContainer: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 20,
-  },
-  errorText: {
-    color: '#F44336',
-    fontSize: 16,
-  },
-  noDataText: {
-    color: '#666',
-    fontStyle: 'italic',
-    textAlign: 'center',
-    marginVertical: 16,
-  },
-  card: {
-    padding: 16,
-    borderRadius: 8,
-    marginBottom: 16,
-    elevation: 2,
-  },
-  cardTitle: {
-    marginBottom: 16,
-  },
-  statsContainer: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    marginBottom: 16,
-  },
-  statItem: {
-    alignItems: 'center',
-    flex: 1,
-  },
-  revenueContainer: {
-    marginTop: 12,
-    paddingTop: 12,
-    borderTopWidth: 1,
-    borderTopColor: '#eee',
-  },
-  locationItem: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    paddingVertical: 12,
-    borderBottomWidth: 1,
-    borderBottomColor: '#eee',
-  },
+  screen: { flex: 1, backgroundColor: '#F8FAFC' },
+  content: { padding: 16, paddingBottom: 32 },
+  header: { gap: 12, marginBottom: 12 },
+  greeting: { fontWeight: '700' },
+  row: { flexDirection: 'row', gap: 12 },
+  chips: { gap: 8 },
+  empty: { alignItems: 'center', gap: 8, paddingVertical: 48 },
 });

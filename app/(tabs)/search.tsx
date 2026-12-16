@@ -1,292 +1,175 @@
-import axios from 'axios';
-import * as React from 'react';
-import { Keyboard, ScrollView, StyleSheet, View } from 'react-native';
-import { Button, Card, Surface, Text, TextInput } from 'react-native-paper';
-import CONFIG from '../config';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
+import { useRef, useState } from 'react';
+import { FlatList, StyleSheet, View } from 'react-native';
+import { Button, Dialog, Portal, Searchbar, Text, TextInput } from 'react-native-paper';
+import { SafeAreaView } from 'react-native-safe-area-context';
+
+import { CheckoutDialog } from '@/components/CheckoutDialog';
+import { ParkingCard } from '@/components/ParkingCard';
+import { api } from '@/lib/api';
+import { formatRwf, MIN_PLATE_LEN, normalizePlate } from '@/lib/format';
+import { useT } from '@/lib/i18n';
+import { useToast } from '@/lib/toast';
+import type { Parking, PayDebtResult, VehicleHistory } from '@/lib/types';
 
 export default function SearchScreen() {
-  const [editingIdx, setEditingIdx] = React.useState<number | null>(null);
-  const [editTimeOut, setEditTimeOut] = React.useState('');
-  const [editPaymentStatus, setEditPaymentStatus] = React.useState<'paid' | 'unpaid'>('paid');
-  const [plate, setPlate] = React.useState('');
-  const [results, setResults] = React.useState<any[]>([]);
-  const [searched, setSearched] = React.useState(false);
-  const [loading, setLoading] = React.useState(false);
-  const [localResults, setLocalResults] = React.useState<any[]>([]);
-  const [statusChanged, setStatusChanged] = React.useState(false);
-  const [parkingId, setParkingId] = React.useState('');
-  const [phoneNumber, setPhoneNumber] = React.useState('');
+  const { t } = useT();
+  const toast = useToast();
+  const seq = useRef(0);
+  const inflight = useRef(false);
+  const [query, setQuery] = useState('');
+  const [plate, setPlate] = useState('');
+  const [history, setHistory] = useState<VehicleHistory | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [selected, setSelected] = useState<Parking | null>(null);
+  const [payOpen, setPayOpen] = useState(false);
+  const [phone, setPhone] = useState('');
+  const [paying, setPaying] = useState(false);
+  const [failed, setFailed] = useState(false);
 
-  React.useEffect(() => {
-    setLocalResults(results.map(r => ({ ...r })));
-  }, [results]);
-
-  const handleSearch = async () => {
-    Keyboard.dismiss();
+  const load = async (p: string) => {
+    const mine = ++seq.current;
     setLoading(true);
-    setSearched(false);
-    setPhoneNumber(''); // Reset phone number on new search
-
     try {
-      const response = await fetch(
-        `${CONFIG.API_BASE_URL}get_parking&plate_number=${plate.trim()}`
-      );
-
-      if (!response.ok) {
-        throw new Error('Failed to fetch data');
-      }
-
-      const data = await response.json();
-      
-      
-
-      const formattedData = data.map((item: any) => ({
-        plate: item.plate_number,
-        parkingId: item.id,
-        owner: item.owner || 'Unknown',
-        parkingLocation: item.location|| 'N/A',
-        timeIn: `${item.arrival_date} ${item.arrival_time}`,
-        timeOut: item.departure_date && item.departure_time
-          ? `${item.departure_date} ${item.departure_time}`
-          : '',
-        vehicle: item.category || 'Vehicle',
-        payment: item.charges || '0',
-        status: item.payment_status,
-        date: item.arrival_dates,
-        phone: item.phone,
-        parkingStatus: item.parking_status,
-      }));
-
-      setResults(formattedData);
-      setParkingId(formattedData[0]?.parkingId || '');
-    } catch (error) {
-      console.error('Error fetching parking data:', error);
-      setResults([]);
+      const h = await api<VehicleHistory>('vehicle_history', { plate: p });
+      if (mine !== seq.current) return;
+      setFailed(false);
+      setHistory(h);
+    } catch (e) {
+      if (mine === seq.current) { setFailed(true); toast.showError(e); }
     } finally {
-      setSearched(true);
-      setLoading(false);
-      setStatusChanged(false);
+      if (mine === seq.current) setLoading(false);
     }
   };
 
-  const handleEdit = (idx: number, result: any) => {
-    setEditingIdx(idx);
-    setEditTimeOut(result.timeOut || new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
-    setEditPaymentStatus(result.status === 'paid' ? 'paid' : 'unpaid');
-    setPhoneNumber(result.phone || '');
+  const submit = () => {
+    const p = normalizePlate(query);
+    if (p.length < MIN_PLATE_LEN) return;
+    setQuery(p);
+    setPlate(p);
+    setHistory(null);
+    load(p);
   };
 
-  const handleCancel = () => {
-    setEditingIdx(null);
-    setEditTimeOut('');
-    setEditPaymentStatus('paid');
-    setPhoneNumber('');
+  const openPay = () => {
+    setPhone(history?.vehicle?.phone ?? '');
+    setPayOpen(true);
   };
 
-const handleConfirm = async (idx: number) => {
-  const updatedEntry = {
-    ...localResults[idx],
-    timeOut: editTimeOut,
-    status: editPaymentStatus,
-    parkingStatus: 'completed',
-    parking_id: parkingId,
+  const payAll = async () => {
+    if (inflight.current) return;
+    inflight.current = true;
+    setPaying(true);
+    try {
+      const r = await api<PayDebtResult>('pay_debt', { plate, phone: phone.trim() || undefined });
+      if (!r.sms.sent && !r.sms.dry_run && r.sms.error !== 'No phone') toast.show(t('search.paySmsFailed'), 'info');
+      else toast.show(t('search.paySuccess'), 'success');
+      setPayOpen(false);
+      setHistory((h) => (h ? { ...h, unpaid_total: 0, unpaid_count: 0 } : h));
+      load(plate);
+    } catch (e) {
+      toast.showError(e);
+    } finally {
+      inflight.current = false;
+      setPaying(false);
+    }
   };
 
-  try {
-    // Update the local state first
-    setLocalResults(prev => {
-      const updated = [...prev];
-      updated[idx] = updatedEntry;
-      return updated;
-    });
+  const v = history?.vehicle;
+  const header = v && history ? (
+    <View style={styles.header}>
+      <Text variant="titleLarge" style={styles.plate}>{v.plate_number}</Text>
+      <Text style={styles.muted}>{v.phone ? t('search.phone', { phone: v.phone }) : t('search.noPhone')}</Text>
+      <Text style={styles.muted}>{t('search.paidTotal', { amount: formatRwf(history.paid_total) })}</Text>
+      {history.unpaid_total > 0 && (
+        <View style={styles.banner}>
+          <Text variant="titleMedium" style={styles.bannerText}>
+            {t('search.debt', { amount: formatRwf(history.unpaid_total), count: history.unpaid_count })}
+          </Text>
+          <Button mode="contained" buttonColor="#B91C1C" onPress={openPay}>{t('search.payAll')}</Button>
+        </View>
+      )}
+      {failed && <Button mode="outlined" onPress={() => load(plate)}>{t('common.retry')}</Button>}
+    </View>
+  ) : null;
 
-    // Send to API
-    const response = await axios.post(`${CONFIG.API_BASE_URL}remove_parking`, {
-      plate_number: updatedEntry.plate,
-      parking_id: updatedEntry.parkingId,
-      phone_number: phoneNumber,
-      departure_time: updatedEntry.timeOut,
-      payment_status: updatedEntry.status,
-      parking_status: updatedEntry.parkingStatus,
-    });
-
-    console.log('Update response:', response.data);
-
-    setEditingIdx(null);
-    setStatusChanged(true);
-    setPhoneNumber('');
-  } catch (error) {
-    console.error('Error updating departure info:', error);
-  }
-};
-
-  const unpaidRecords = localResults.filter(r => r.status === 'unpaid');
-  const totalUnpaid = unpaidRecords.reduce((sum, r) => sum + Number(r.payment), 0);
+  const emptyText = loading ? null : failed ? t('search.failed') : !history ? t('search.hint') : !v ? t('search.notFound') : t('search.noHistory');
 
   return (
-    <Surface style={styles.container}>
-      <Text variant="headlineMedium" style={styles.title}>Search Parking by Plate</Text>
-
-      <TextInput
-        label="Plate Number"
-        value={plate}
-        onChangeText={setPlate}
-        mode="outlined"
-        autoCapitalize="characters"
-        style={styles.input}
-        left={<TextInput.Icon icon="car" />}
+    <SafeAreaView style={styles.screen} edges={['top']}>
+      <View style={styles.bar}>
+        <Searchbar
+          placeholder={t('search.placeholder')}
+          value={query}
+          onChangeText={(x) => setQuery(normalizePlate(x))}
+          onSubmitEditing={submit}
+          autoCapitalize="characters"
+          autoCorrect={false}
+          loading={loading}
+        />
+        <Button mode="contained" onPress={submit} disabled={loading || query.length < MIN_PLATE_LEN}>{t('search.button')}</Button>
+      </View>
+      <FlatList
+        data={history?.parkings ?? []}
+        keyExtractor={(p) => String(p.id)}
+        ListHeaderComponent={header}
+        renderItem={({ item }) => (
+          <ParkingCard
+            parking={item}
+            showDate
+            onPress={item.parking_status === 'active' ? () => setSelected(item) : undefined}
+          />
+        )}
+        ItemSeparatorComponent={() => <View style={{ height: 10 }} />}
+        contentContainerStyle={styles.content}
+        keyboardShouldPersistTaps="handled"
+        ListEmptyComponent={
+          emptyText ? (
+            <View style={styles.empty}>
+              <MaterialCommunityIcons name="magnify" size={56} color="#94A3B8" />
+              <Text variant="bodyLarge" style={styles.muted}>{emptyText}</Text>
+              {failed && <Button mode="outlined" onPress={() => load(plate)}>{t('common.retry')}</Button>}
+            </View>
+          ) : null
+        }
       />
-      
-
-
-      <Button
-        mode="contained"
-        onPress={handleSearch}
-        loading={loading}
-        disabled={!plate.trim()}
-        style={styles.button}
-      >
-        Search
-      </Button>
-
-      <ScrollView style={{ flex: 1 }}>
-        {searched && unpaidRecords.length > 0 && !loading && (
-          <Card style={styles.unpaidCard}>
-            <Card.Title title="Unpaid Amounts" />
-            <Card.Content>
-              <Text>Total unpaid: {totalUnpaid} RWF</Text>
-              <Text>Unpaid records: {unpaidRecords.length}</Text>
-            </Card.Content>
-          </Card>
-        )}
-
-        {searched && localResults.length === 0 && !loading && (
-          <Text style={styles.noResult}>No parking info found for this plate.</Text>
-        )}
-
-        {localResults.map((result, idx) => {
-          const isEditing = editingIdx === idx;
-          return (
-            <Card key={idx} style={styles.resultCard}>
-              <Card.Title title={result.vehicle} subtitle={`AMAKURU YIKINYABIZIGA:`} />
-              <Card.Content>
-                <Text>PlaKe: {result.plate}</Text>
-                <Text>Aho yaparitse: {result.parkingLocation}</Text>
-                <Text>Itariki: {result.date}</Text>
-                <Text>Igihe yinjiriye: {result.timeIn}</Text>
-                <Text>Igihe yasohokeye: {result.timeOut}</Text>
-                <Text>Ubwishyu: {result.payment} RWF ({result.status})</Text>
-                <Text>Status: {result.parkingStatus}</Text>
-
-                {!isEditing && result.parkingStatus === 'active' && (
-                  <Button
-                    mode="contained"
-                    onPress={() => handleEdit(idx, result)}
-                    style={styles.statusButton}
-                  >
-                    KURAMO
-                  </Button>
-                )}
-
-                {isEditing && (
-                  <View>
-                    <Text style={{ marginTop: 10 }}>Confirm Departure:</Text>
-                    
-                    <TextInput
-                      label="Phone Number"
-                      value={phoneNumber}
-                      onChangeText={setPhoneNumber}
-                      mode="outlined"
-                      keyboardType="phone-pad"
-                      style={{ marginTop: 8 }}
-                    />
-
-                    <TextInput
-                      label="Time Out"
-                      value={editTimeOut}
-                      onChangeText={setEditTimeOut}
-                      mode="outlined"
-                      style={{ marginTop: 8 }}
-                    />
-
-                    <Text style={{ marginTop: 8 }}>Payment Status</Text>
-                    <Button
-                      mode={editPaymentStatus === 'paid' ? 'contained' : 'outlined'}
-                      onPress={() => setEditPaymentStatus('paid')}
-                      style={{ marginTop: 6, marginRight: 8 }}
-                    >
-                      Yishyuye
-                    </Button>
-                    <Button
-                      mode={editPaymentStatus === 'unpaid' ? 'contained' : 'outlined'}
-                      onPress={() => setEditPaymentStatus('unpaid')}
-                      style={{ marginTop: 6 }}
-                    >
-                      Ntiyishyuye
-                    </Button>
-
-                    <Button
-                      mode="contained"
-                      onPress={() => handleConfirm(idx)}
-                      style={{ marginTop: 12 }}
-                    >
-                      EMEZA GUKURAMO
-                    </Button>
-                    <Button
-                      mode="text"
-                      onPress={handleCancel}
-                      style={{ marginTop: 4 }}
-                    >
-                      Cancel
-                    </Button>
-                  </View>
-                )}
-
-                {statusChanged && editingIdx === null && (
-                  <Text style={{ color: 'green', marginTop: 4 }}>Byegenze neza.</Text>
-                )}
-              </Card.Content>
-            </Card>
-          );
-        })}
-      </ScrollView>
-    </Surface>
+      <CheckoutDialog
+        parking={selected}
+        onDismiss={() => setSelected(null)}
+        onDone={() => { setSelected(null); load(plate); }}
+      />
+      <Portal>
+        <Dialog visible={payOpen} onDismiss={paying ? undefined : () => setPayOpen(false)}>
+          <Dialog.Title>{t('search.payTitle')}</Dialog.Title>
+          <Dialog.Content style={{ gap: 12 }}>
+            <Text variant="bodyLarge">
+              {t('search.payBody', {
+                plate, amount: formatRwf(history?.unpaid_total ?? 0), count: history?.unpaid_count ?? 0,
+              })}
+            </Text>
+            <TextInput mode="outlined" label={t('checkout.phone')} value={phone} onChangeText={setPhone}
+              keyboardType="phone-pad" />
+          </Dialog.Content>
+          <Dialog.Actions>
+            <Button onPress={() => setPayOpen(false)} disabled={paying}>{t('common.cancel')}</Button>
+            <Button mode="contained" onPress={payAll} disabled={paying} loading={paying}>
+              {t('search.payConfirm')}
+            </Button>
+          </Dialog.Actions>
+        </Dialog>
+      </Portal>
+    </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    padding: 24,
-    backgroundColor: '#fff',
-  },
-  title: {
-    marginBottom: 24,
-    textAlign: 'center',
-  },
-  input: {
-    marginBottom: 16,
-  },
-  button: {
-    marginBottom: 24,
-  },
-  unpaidCard: {
-    marginTop: 12,
-    backgroundColor: '#ffeaea',
-    borderColor: '#ff7675',
-    borderWidth: 1,
-  },
-  resultCard: {
-    marginTop: 12,
-    backgroundColor: '#f6f6f6',
-  },
-  statusButton: {
-    marginTop: 10,
-    alignSelf: 'flex-start',
-  },
-  noResult: {
-    marginTop: 16,
-    color: 'gray',
-    textAlign: 'center',
-  },
+  screen: { flex: 1, backgroundColor: '#F8FAFC' },
+  bar: { padding: 16, paddingBottom: 0, gap: 8 },
+  content: { padding: 16, paddingBottom: 32 },
+  header: { gap: 4, marginBottom: 12 },
+  plate: { fontWeight: '700' },
+  muted: { color: '#64748B' },
+  banner: { backgroundColor: '#FEE2E2', borderRadius: 12, padding: 12, gap: 8, marginTop: 8 },
+  bannerText: { color: '#B91C1C', fontWeight: '700' },
+  empty: { alignItems: 'center', gap: 8, paddingVertical: 48 },
 });
